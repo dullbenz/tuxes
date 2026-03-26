@@ -1,0 +1,25 @@
+[package]
+name = "tuxes-hash"
+description = "BLAKE3 parallel file hashing and Merkle tree construction for tuxes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+rayon.workspace = true
+walkdir.workspace = true
+ignore.workspace = true
+serde = { workspace = true }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+criterion.workspace = true
+serde_json.workspace = true
+
+[[bench]]
+name = "hashing"
+harness = false

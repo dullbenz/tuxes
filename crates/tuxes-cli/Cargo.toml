@@ -1,0 +1,17 @@
+[package]
+name = "tuxes-cli"
+description = "CLI interface for tuxes monorepo tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tuxes"
+path = "src/main.rs"
+
+[dependencies]
+tuxes-hash.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
