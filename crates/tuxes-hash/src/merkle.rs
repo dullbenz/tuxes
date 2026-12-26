@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -69,65 +69,7 @@ impl MerkleTree {
     ///
     /// Intermediate directory hashes are computed bottom-up.
     pub fn build(root: &Path, file_hashes: BTreeMap<PathBuf, NodeHash>) -> Self {
-        // Collect all directory paths that need interior hashes.
-        let mut dir_children: BTreeMap<PathBuf, BTreeMap<PathBuf, NodeHash>> = BTreeMap::new();
-
-        // Ensure the root directory entry exists.
-        dir_children.entry(PathBuf::new()).or_default();
-
-        for (rel_path, hash) in &file_hashes {
-            // Register the file under each ancestor directory.
-            let mut ancestor = rel_path.clone();
-            while ancestor.pop() {
-                dir_children
-                    .entry(ancestor.clone())
-                    .or_default()
-                    .insert(rel_path.clone(), *hash);
-            }
-            // Also register under root (empty path) if the file is at the top level.
-            dir_children
-                .entry(PathBuf::new())
-                .or_default()
-                .insert(rel_path.clone(), *hash);
-        }
-
-        // Compute directory hashes starting from deepest to shallowest.
-        // Since BTreeMap is sorted lexicographically and we process from
-        // longest paths first, children are always computed before parents.
-        let mut nodes: BTreeMap<PathBuf, NodeHash> = file_hashes;
-        let mut sorted_dirs: Vec<_> = dir_children.keys().cloned().collect();
-        sorted_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-
-        for dir_path in &sorted_dirs {
-            // Build the children map using only direct children's hashes.
-            let direct_children: BTreeMap<PathBuf, NodeHash> = nodes
-                .iter()
-                .filter(|(path, _)| {
-                    if let Some(parent) = path.parent() {
-                        parent == dir_path.as_path()
-                    } else {
-                        dir_path.as_os_str().is_empty()
-                    }
-                })
-                .map(|(p, h)| (p.clone(), *h))
-                .collect();
-
-            if !direct_children.is_empty() || dir_path.as_os_str().is_empty() {
-                let hash = NodeHash::of_children(&direct_children);
-                nodes.insert(dir_path.clone(), hash);
-            }
-        }
-
-        let root_hash = nodes
-            .get(Path::new(""))
-            .copied()
-            .unwrap_or(NodeHash::of_children(&BTreeMap::new()));
-
-        Self {
-            root: root.to_path_buf(),
-            root_hash,
-            nodes,
-        }
+        IndexedTree::new(root, file_hashes).tree
     }
 
     pub fn root_hash(&self) -> &NodeHash {
@@ -175,5 +117,149 @@ impl MerkleTree {
         changed.sort();
         changed.dedup();
         changed
+    }
+}
+
+/// The mutable scanner keeps each directory's *direct* children in path order.
+/// The public snapshot stays flat, ordered, and compatible with existing serde data.
+pub(crate) struct IndexedTree {
+    pub(crate) tree: MerkleTree,
+    children: HashMap<PathBuf, BTreeMap<PathBuf, NodeHash>>,
+}
+
+impl IndexedTree {
+    pub(crate) fn new(root: &Path, files: impl IntoIterator<Item = (PathBuf, NodeHash)>) -> Self {
+        let mut index = Self {
+            tree: MerkleTree {
+                root: root.to_owned(),
+                root_hash: NodeHash::from_bytes([0; 32]),
+                nodes: BTreeMap::new(),
+            },
+            children: HashMap::from([(PathBuf::new(), BTreeMap::new())]),
+        };
+        index.apply(Vec::new(), files);
+        index
+    }
+
+    pub(crate) fn is_file(&self, path: &Path) -> bool {
+        self.tree.nodes.contains_key(path) && !self.children.contains_key(path)
+    }
+
+    pub(crate) fn files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.tree
+            .nodes
+            .keys()
+            .filter(|p| !self.children.contains_key(*p))
+    }
+
+    /// Apply a complete batch of file changes after all fallible I/O has finished.
+    /// Remove leaves first so the same path can switch between file and directory.
+    pub(crate) fn apply(
+        &mut self,
+        removed: Vec<PathBuf>,
+        files: impl IntoIterator<Item = (PathBuf, NodeHash)>,
+    ) -> usize {
+        let mut dirty = BTreeSet::new();
+        if self.tree.nodes.is_empty() {
+            dirty.insert(PathBuf::new());
+        }
+        for path in removed {
+            self.remove_file(&path, &mut dirty);
+        }
+        for (path, hash) in files {
+            if self.tree.get(&path) != Some(&hash) {
+                self.store(path, hash, &mut dirty);
+            }
+        }
+
+        // A path sorts after every prefix. Popping from the end means all
+        // children finish before their parent, even across disjoint branches.
+        let mut count = 0;
+        while let Some(dir) = dirty.pop_last() {
+            let hash = NodeHash::of_children(&self.children[&dir]);
+            self.store(dir, hash, &mut dirty);
+            count += 1;
+        }
+        count
+    }
+
+    fn store(&mut self, path: PathBuf, hash: NodeHash, dirty: &mut BTreeSet<PathBuf>) {
+        if let Some(parent) = path.parent() {
+            dirty.insert(parent.to_owned());
+            self.children
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(path.clone(), hash);
+        } else {
+            self.tree.root_hash = hash;
+        }
+        self.tree.nodes.insert(path, hash);
+    }
+
+    fn remove_file(&mut self, mut path: &Path, dirty: &mut BTreeSet<PathBuf>) {
+        while let Some(parent) = path.parent() {
+            self.tree.nodes.remove(path);
+            let siblings = self
+                .children
+                .get_mut(parent)
+                .expect("indexed file must have a parent");
+            siblings.remove(path);
+            if !siblings.is_empty() || parent.as_os_str().is_empty() {
+                dirty.insert(parent.to_owned());
+                break;
+            }
+            // Empty directories have no node in a clean scan. An earlier
+            // deletion in this batch may already have queued this directory.
+            dirty.remove(parent);
+            self.children.remove(parent);
+            path = parent;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files(entries: &[(&str, &str)]) -> BTreeMap<PathBuf, NodeHash> {
+        entries
+            .iter()
+            .map(|(name, value)| (PathBuf::from(name), NodeHash::of_content(value.as_bytes())))
+            .collect()
+    }
+
+    #[test]
+    fn siblings_share_one_parent_update() {
+        let mut index = IndexedTree::new(
+            Path::new("."),
+            files(&[("a/src/one", "1"), ("a/src/two", "2"), ("b/lib", "3")]),
+        );
+        let untouched = *index.tree.get(Path::new("b")).unwrap();
+        let changes = files(&[("a/src/one", "a"), ("a/src/two", "b")]);
+        assert_eq!(index.apply(Vec::new(), changes.clone()), 3);
+        assert_eq!(index.apply(Vec::new(), changes.clone()), 0);
+        assert_eq!(index.tree.get(Path::new("b")), Some(&untouched));
+
+        let src = NodeHash::of_children(&changes);
+        let a = NodeHash::of_children(&BTreeMap::from([("a/src".into(), src)]));
+        let expected =
+            NodeHash::of_children(&BTreeMap::from([("a".into(), a), ("b".into(), untouched)]));
+        assert_eq!(index.tree.root_hash(), &expected);
+    }
+
+    #[test]
+    fn removing_final_files_prunes_ancestors_and_hashes_empty_root_once() {
+        let mut index = IndexedTree::new(Path::new("."), files(&[("a/b/c", "1"), ("d/e", "2")]));
+        assert_eq!(
+            index.apply(vec!["a/b/c".into(), "d/e".into()], BTreeMap::new()),
+            1
+        );
+        assert_eq!(index.tree.len(), 1);
+        assert_eq!(
+            *index.tree.root_hash(),
+            NodeHash::of_children(&BTreeMap::new())
+        );
+        assert_eq!(index.apply(vec![], files(&[("a", "1")])), 1);
+        assert_eq!(index.tree.len(), 2);
     }
 }

@@ -88,21 +88,78 @@ pub enum HashError {
 
 ### 4. Deterministic Merkle Trees
 
-- **Why:** Cache keys must be reproducible across machines and runs
-- **How:**
-  - Files sorted by path before hashing
-  - Directory hashes include child paths (renames detected)
-  - `BTreeMap` for insertion-order independence
-- **Trade-off:** Slightly more CPU time for sorting, but guarantees correctness
+Files may be discovered and hashed in any order. Each folder keeps its direct
+children in a [Rust ordered map](https://doc.rust-lang.org/std/collections/struct.BTreeMap.html).
+Iteration produces the same path order after every edit. Each entry uses its
+full path relative to the scan root and its 32-byte fingerprint, preserving
+the existing directory format for the same inputs.
 
-### 5. Bottom-Up Tree Construction
+## Incremental updates
 
-- **Why:** Avoids recursive descent and enables efficient parallel hashing
-- **How:**
-  1. Hash all files in parallel → `BTreeMap<PathBuf, NodeHash>`
-  2. Sort directories by depth (deepest first)
-  3. Compute directory hashes bottom-up using direct children
-- **Result:** O(n) construction where n = file count
+`IncrementalScanner::new(root, options)` builds an in-memory index. Pass a
+complete list of root-relative paths to `update`. Renames need the previous
+and new paths. Each successful call returns `files_hashed` and
+`directories_hashed`. Read the current snapshot through `tree()`.
+
+1. Deduplicate events and read the final state of each affected file. When
+   membership could change, walk the paths again to apply the same ignore
+   rules. Read new files and affected subtrees while reusing other file hashes.
+2. Finish all fallible reads before mutating the snapshot. Remove vanished
+   files and prune empty directories, then install changed fingerprints.
+3. Queue affected parents in a set. Pop the greatest path first. A descendant
+   always sorts after its parent, so siblings finish before their shared parent.
+   This approach parallels [Git’s cache tree](https://git-scm.com/docs/gitformat-index.html#_cache_tree).
+4. Each affected folder combines all of its direct entries once. For one
+   changed file in a balanced binary layout, that is two inputs per level.
+   In general the work is proportional to the entries and path bytes in
+   affected folders, plus index operations. One very wide folder can still
+   require a linear pass.
+
+`rescan()` reads every file when the event stream is incomplete. Following
+symlinks and detecting a changed file with multiple Unix hard links also
+trigger a full check because the same data can have several paths. Git
+administrative files are excluded so a checkout can restore the original
+fingerprint. A change to global ignore configuration requires a rescan.
+
+### Why keep path order?
+
+Start with `a, m, z`. Remove `m` on another branch and restore it on return.
+Appending to a recorded sequence produces `a, z, m`. Both worktrees now have
+the same files but use different cache keys. Remembering slots for deleted
+files could repair this one case, yet a fresh checkout would still have no
+record of which file arrived first.
+
+Run the comparison and its deterministic checks from the workspace root.
+
+```bash
+cargo run --release -p tuxes-hash --example order_experiment
+cargo test -p tuxes-hash --example order_experiment
+cargo test -p tuxes-hash --test incremental
+```
+
+The example times an index update plus one directory combination per batch.
+It uses precomputed child fingerprints, excludes file I/O, rotates trial order
+and reports the median of 21 measured rounds after three warmups. Recorded
+order preserves existing slots on edits and appends new names. The following
+sample uses 4,096 siblings on Apple silicon, in microseconds per scenario.
+
+| Scenario | Sort on demand | Ordered map | Recorded order | Recorded agrees with fresh scan |
+|---|---:|---:|---:|:---:|
+| Shuffled initial load | 2023.31 | 2234.06 | 639.96 | No |
+| One edit | 1732.27 | 253.69 | 243.38 | Yes |
+| Eight edits | 1723.60 | 260.38 | 242.33 | Yes |
+| Add in the middle | 1737.65 | 255.96 | 243.06 | No |
+| Append at the end | 1725.10 | 257.56 | 244.48 | Yes |
+| Delete | 1720.48 | 255.08 | 243.12 | Yes |
+| Rename | 1726.35 | 252.52 | 242.94 | No |
+| Branch A → B → A | 3448.15 | 510.73 | 490.42 | No |
+
+The last row models two batches. The integration test also switches real
+branches in a temporary Git repository and checks every node against a fresh
+scan. Timings vary with hardware and workload. Arrival order was faster here
+but disagreed with canonical order in five of nine scenarios at both sizes,
+including the addition before the first entry. Maintaining path order avoids
+a fresh sort on each update and keeps cache keys reproducible.
 
 ## Implementation Details
 
@@ -127,8 +184,8 @@ Files exceeding `max_file_size` are hashed by metadata (path + size) instead of 
 This ensures:
 
 - Renames change the hash (paths included)
-- Order-independent (sorted before hashing)
-- Incremental updates possible (hash only changed subtrees)
+- Independent of file discovery order
+- Incremental updates reuse unchanged branches
 
 ### Error Handling (`error.rs`)
 
@@ -140,7 +197,7 @@ Uses `thiserror` for zero-cost error types with context:
 
 ## Test Coverage
 
-**15 unit tests** in `scanner.rs::tests` covering:
+Scanner tests cover these behaviours.
 
 | Category                | Tests                                                               |
 | ----------------------- | ------------------------------------------------------------------- |
@@ -269,19 +326,17 @@ cargo fmt --check
 # Linting (zero warnings)
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Tests (15/15 passing)
+# Tests
 cargo test --workspace
+cargo test -p tuxes-hash --example order_experiment
 ```
-
-**Current status:** ✅ All checks passing
 
 ## Limitations & Future Work
 
 ### Current Limitations
 
-1. **No incremental updates** — must rescan entire tree to detect changes
-2. **Memory-bound** — entire tree held in RAM (not an issue for <1M files)
-3. **No caching** — every scan reads all files from disk
+1. The index and cached folder entries occupy memory for the lifetime of the scanner.
+2. Complete change events must come from the caller. A one-shot invocation starts cold.
 
 ### Future Enhancements (Phase 1.2+)
 

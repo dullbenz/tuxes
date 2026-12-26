@@ -1,4 +1,7 @@
 use clap::Parser;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use tuxes_hash::{IncrementalScanner, ScanOptions};
 
 #[derive(Parser)]
 #[command(name = "tuxes", about = "Monorepo productivity platform")]
@@ -13,32 +16,67 @@ enum Command {
     Hash {
         /// Path to scan
         #[arg(default_value = ".")]
-        path: String,
+        path: PathBuf,
+        /// After printing the initial root, read one JSON array of relative paths per line.
+        #[arg(long)]
+        updates: bool,
     },
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
+        .with_writer(io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
 
-    let cli = Cli::parse();
-
-    match cli.command {
-        Command::Hash { path } => {
-            let root = std::path::Path::new(&path);
-            match tuxes_hash::scan(root) {
-                Ok(tree) => {
-                    println!("{}", tree.root_hash());
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    std::process::exit(1);
-                }
+    match Cli::parse().command {
+        Command::Hash { path, updates } => {
+            let mut scanner = IncrementalScanner::new(&path, ScanOptions::default())?;
+            let mut out = io::stdout().lock();
+            writeln!(out, "{}", scanner.tree().root_hash())?;
+            out.flush()?;
+            if updates {
+                process_updates(&mut scanner, io::stdin().lock(), out)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn process_updates(
+    scanner: &mut IncrementalScanner,
+    input: impl BufRead,
+    mut output: impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for line in input.lines() {
+        let changes: Vec<PathBuf> = serde_json::from_str(&line?)?;
+        scanner.update(&changes)?;
+        writeln!(output, "{}", scanner.tree().root_hash())?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_batch_emits_a_root_and_malformed_input_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a");
+        std::fs::write(&file, "hello").unwrap();
+        let mut scanner = IncrementalScanner::new(tmp.path(), ScanOptions::default()).unwrap();
+        let initial = *scanner.tree().root_hash();
+        std::fs::rename(&file, tmp.path().join("b")).unwrap();
+        let mut output = Vec::new();
+        process_updates(&mut scanner, b"[\"a\",\"b\"]\n[]\n".as_slice(), &mut output).unwrap();
+        let fresh = *tuxes_hash::scan(tmp.path()).unwrap().root_hash();
+        assert_ne!(initial, fresh);
+        assert_eq!(output, format!("{fresh}\n{fresh}\n").as_bytes());
+        assert!(process_updates(&mut scanner, b"bad\n".as_slice(), output).is_err());
     }
 }

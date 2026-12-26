@@ -29,7 +29,7 @@ Built for developers who need fast, reliable, and transparent build orchestratio
 - Merkle tree construction for content-addressable fingerprinting
 - `.gitignore` awareness via ripgrep's `ignore` crate
 - Deterministic hashing (renames detected, order-independent)
-- 15 passing tests with full coverage
+- Incremental updates for batches of changes in a running scanner
 
 **Next Up:**
 - Phase 1.2: Project Graph Engine
@@ -79,10 +79,30 @@ cargo run -- hash .
 a3f5e8d9c7b2a1e6f4d8c3b9a7e5f2d1c8b6a4e9f7d5c3b1a8e6f4d2c9b7a5e3
 ```
 
-This hash represents the entire state of your directory tree and will change if:
-- Any file content changes
-- Files are added or removed
-- Files are renamed or moved
+The root reflects included files, their paths and Unix executable bits. Git metadata
+(`.git`) is excluded. Files above the scanner's size limit use path and size in
+place of content, so same-size edits to those files can go undetected.
+
+### Update a running scan
+
+Run `tuxes hash --updates /path/to/project`. It prints the initial root. After
+changing files on disk, send one JSON array of relative paths per line on stdin.
+Each line produces one new root. For example, after editing two files and then
+renaming a third, send the following two batches.
+
+```jsonl
+["src/a.rs", "src/b.rs"]
+["old/name.rs", "new/name.rs"]
+```
+
+Report both sides of a move. A directory covers its descendants. Send `["."]`
+to reconcile everything after missing events or changing branches without a
+complete list. The cache lives until the process exits. A one-shot `tuxes hash`
+still performs a fresh scan.
+
+Library callers can keep an `IncrementalScanner` and call `update` for each
+batch or `rescan` to reconcile. The returned counts show how many files and
+directories were hashed. See the [ordering experiment and update rules](./docs/implementation/phase-1.1-blake3-scanner.md#incremental-updates).
 
 ---
 
@@ -97,19 +117,10 @@ tuxes uses [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) for content hashing:
 
 ### Merkle Tree Structure
 
-Directory hashes are computed bottom-up:
-```
-root_hash = BLAKE3(
-  "src/main.rs" || hash(main.rs) ||
-  "src/lib.rs"  || hash(lib.rs)  ||
-  "README.md"   || hash(README.md)
-)
-```
-
-This ensures:
-- **Deterministic** — same tree → same hash (regardless of scan order)
-- **Rename-sensitive** — file paths included in hash computation
-- **Incremental** — only changed subtrees need rehashing (Phase 1.3)
+Each directory combines the relative paths and fingerprints of its direct
+children in path order. A folder with two files contributes one fingerprint to
+its parent. If both files change together, the folder and its ancestors are
+each recomputed once. Other branches keep their previous fingerprints.
 
 ### Daemonless Design (Planned)
 
