@@ -1,7 +1,6 @@
 use crate::error::HashError;
-use crate::merkle::{MerkleTree, NodeHash};
+use crate::merkle::{IndexedTree, MerkleTree, NodeHash};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +11,7 @@ pub struct ScanOptions {
     pub respect_gitignore: bool,
     /// Follow symbolic links (default: false).
     pub follow_symlinks: bool,
-    /// Maximum file size to hash in bytes. Files larger than this are skipped.
+    /// Maximum file size to hash in bytes. Larger files use a metadata fingerprint.
     /// Default: 100 MiB.
     pub max_file_size: u64,
     /// Number of threads for parallel hashing. `None` means use all available
@@ -40,50 +39,50 @@ pub fn scan(root: &Path) -> Result<MerkleTree, HashError> {
 
 /// Scan a directory tree with explicit options.
 pub fn scan_with_options(root: &Path, opts: &ScanOptions) -> Result<MerkleTree, HashError> {
+    Ok(scan_indexed(root, opts)?.tree)
+}
+
+pub(crate) fn scan_indexed(root: &Path, opts: &ScanOptions) -> Result<IndexedTree, HashError> {
     let root = root
         .canonicalize()
         .map_err(|e| HashError::io(root.display().to_string(), e))?;
-
-    if !root.exists() {
-        return Err(HashError::RootNotFound(root.display().to_string()));
-    }
-    if !root.is_dir() {
-        return Err(HashError::NotADirectory(root.display().to_string()));
-    }
-
-    let file_paths = collect_files(&root, opts)?;
-
-    let maybe_pool = opts.threads.map(|n| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .build()
-            .expect("failed to build rayon thread pool")
-    });
-
-    let hash_work = || -> Result<BTreeMap<PathBuf, NodeHash>, HashError> {
-        file_paths
-            .par_iter()
-            .map(|abs_path| {
-                let rel = abs_path
-                    .strip_prefix(&root)
-                    .expect("file should be under root")
-                    .to_path_buf();
-                let hash = hash_file(abs_path, opts.max_file_size)?;
-                Ok((rel, hash))
-            })
-            .collect()
-    };
-
-    let file_hashes = match &maybe_pool {
-        Some(pool) => pool.install(hash_work)?,
-        None => hash_work()?,
-    };
-
-    Ok(MerkleTree::build(&root, file_hashes))
+    let paths = collect_files(&root, opts)?;
+    Ok(IndexedTree::new(&root, hash_files(&root, paths, opts)?))
 }
 
-/// Collect all file paths under `root` that should be hashed.
-fn collect_files(root: &Path, opts: &ScanOptions) -> Result<Vec<PathBuf>, HashError> {
+/// Finish all I/O before modifying a snapshot. Discovery and worker order
+/// do not affect the ordered map of children in each directory.
+pub(crate) fn hash_files(
+    root: &Path,
+    paths: Vec<PathBuf>,
+    opts: &ScanOptions,
+) -> Result<Vec<(PathBuf, NodeHash)>, HashError> {
+    let hash = |path: PathBuf| {
+        let digest = hash_file(&root.join(&path), opts.max_file_size)?;
+        Ok((path, digest))
+    };
+    if paths.len() < 2 || opts.threads == Some(1) {
+        return paths.into_iter().map(hash).collect();
+    }
+    let work = || paths.into_par_iter().map(hash).collect();
+    match opts.threads {
+        Some(n) => rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .map_err(|e| HashError::io(root.display().to_string(), std::io::Error::other(e)))?
+            .install(work),
+        None => work(),
+    }
+}
+
+/// Collect relative paths. Ignore rules apply equally to cold and warm scans.
+pub(crate) fn collect_files(root: &Path, opts: &ScanOptions) -> Result<Vec<PathBuf>, HashError> {
+    if !fs::symlink_metadata(root)
+        .map_err(|e| HashError::io(root.display().to_string(), e))?
+        .is_dir()
+    {
+        return Err(HashError::NotADirectory(root.display().to_string()));
+    }
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -91,15 +90,21 @@ fn collect_files(root: &Path, opts: &ScanOptions) -> Result<Vec<PathBuf>, HashEr
         .git_global(opts.respect_gitignore)
         .git_exclude(opts.respect_gitignore)
         .follow_links(opts.follow_symlinks)
-        .sort_by_file_name(|a, b| a.cmp(b));
+        // Git's index, logs and refs change even when the working files do not.
+        .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git");
 
     let mut files = Vec::new();
     for entry in builder.build() {
         let entry = entry
             .map_err(|e| HashError::io(e.to_string(), std::io::Error::other(e.to_string())))?;
-        let path = entry.path();
-        if path.is_file() {
-            files.push(path.to_path_buf());
+        if entry.file_type().is_some_and(|ty| ty.is_file()) {
+            files.push(
+                entry
+                    .path()
+                    .strip_prefix(root)
+                    .expect("walk starts at root")
+                    .to_owned(),
+            );
         }
     }
     Ok(files)

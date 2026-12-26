@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum HashError {
+    #[error("expected a relative path inside the scan root, got `{0}`")]
+    InvalidChange(std::path::PathBuf),
+
     #[error("io error at `{path}`: {source}")]
     Io {
         path: String,
