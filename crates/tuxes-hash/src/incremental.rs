@@ -1,6 +1,7 @@
 //! Reuse a scan across complete batches of filesystem events.
+use crate::cache::FileCache;
 use crate::merkle::IndexedTree;
-use crate::scanner::{collect_files, hash_files, scan_indexed};
+use crate::scanner::{canonical_root, collect_files, hash_files, scan_indexed};
 use crate::{HashError, MerkleTree, ScanOptions};
 use std::collections::HashSet;
 use std::fs;
@@ -18,13 +19,52 @@ pub struct UpdateStats {
 pub struct IncrementalScanner {
     index: IndexedTree,
     options: ScanOptions,
+    cache: Option<FileCache>,
 }
 
 impl IncrementalScanner {
     /// Start with a complete scan and cache ordered children for each folder.
     pub fn new(root: &Path, options: ScanOptions) -> Result<Self, HashError> {
         let index = scan_indexed(root, &options)?;
-        Ok(Self { index, options })
+        Ok(Self {
+            index,
+            options,
+            cache: None,
+        })
+    }
+
+    /// Start a local scan using a best-effort file hash cache outside the scan root.
+    /// Use [Self::new] for a fresh read of every included file within the size limit.
+    pub fn new_with_cache(
+        root: &Path,
+        options: ScanOptions,
+        directory: &Path,
+    ) -> Result<Self, HashError> {
+        let root = canonical_root(root)?;
+        let Some(mut cache) = FileCache::load(&root, directory, &options) else {
+            return Self::new(&root, options);
+        };
+        let paths = collect_files(&root, &options)?;
+        let mut files = cache.scan(&root, paths, &options, true)?;
+        cache.replace(&mut files);
+        let index = IndexedTree::new(
+            &root,
+            files.into_iter().map(|file| (file.path, file.digest)),
+        );
+        Ok(Self {
+            index,
+            options,
+            cache: Some(cache),
+        })
+    }
+
+    /// Atomically save the current file hash cache, if enabled. A write failure
+    /// has no effect on the live snapshot. Call after successful scans or batches.
+    pub fn save_cache(&mut self) -> std::io::Result<()> {
+        match &mut self.cache {
+            Some(cache) => cache.save(),
+            None => Ok(()),
+        }
     }
 
     pub fn tree(&self) -> &MerkleTree {
@@ -136,7 +176,18 @@ impl IncrementalScanner {
         edits: Vec<PathBuf>,
         removed: Vec<PathBuf>,
     ) -> Result<UpdateStats, HashError> {
-        let files = hash_files(self.tree().root_path(), edits, &self.options)?;
+        let root = self.index.tree.root_path();
+        let files = if let Some(cache) = &mut self.cache {
+            // An explicit event calls for a fresh read regardless of the cache metadata.
+            let mut files = cache.scan(root, edits, &self.options, false)?;
+            cache.update(&mut files, &removed);
+            files
+                .into_iter()
+                .map(|file| (file.path, file.digest))
+                .collect()
+        } else {
+            hash_files(root, edits, &self.options)?
+        };
         Ok(UpdateStats {
             files_hashed: files.len(),
             directories_hashed: self.index.apply(removed, files),

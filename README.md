@@ -79,9 +79,30 @@ cargo run -- hash .
 a3f5e8d9c7b2a1e6f4d8c3b9a7e5f2d1c8b6a4e9f7d5c3b1a8e6f4d2c9b7a5e3
 ```
 
-The root reflects included files, their paths and Unix executable bits. Git metadata
-(`.git`) is excluded. Files above the scanner's size limit use path and size in
-place of content, so same-size edits to those files can go undetected.
+The root reflects included file contents, their paths and Unix executable
+bits. Git administrative files (`.git`) are excluded.
+
+### Reuse hashes between runs
+
+By default local CLI runs save the content hashes in the operating system's
+user cache directory. On restart, tuxes walks the project to find additions,
+removals and ignore-rule changes. It reads the contents again when the saved
+metadata differs, reliable metadata is unavailable, or timestamps are too
+recent to safely reuse. A cache that is missing or unreadable starts cold.
+
+Run `tuxes hash --no-cache .` to read and hash all included content, including
+large files. The CLI also bypasses the disk cache when `CI` is set to a value
+other than empty, `false`, or `0`. Library callers can opt in with
+`IncrementalScanner::new_with_cache` and checkpoint with `save_cache`. The
+library's existing file size limit still applies unless configured otherwise.
+
+### Release builds
+
+Use a clean checkout of the exact approved commit. Build outputs need a
+separate cache key that also accounts for inputs such as the lockfile,
+toolchain version, target, and build flags. Use `tuxes hash --no-cache` if the
+pipeline needs a content fingerprint of its working files. Keep release cache
+writes limited to trusted jobs.
 
 ### Update a running scan
 
@@ -97,8 +118,9 @@ renaming a third, send the following two batches.
 
 Report both sides of a move. A directory covers its descendants. Send `["."]`
 to reconcile everything after missing events or changing branches without a
-complete list. The cache lives until the process exits. A one-shot `tuxes hash`
-still performs a fresh scan.
+complete list. The running scanner keeps the tree in memory. The CLI saves
+its local file hash cache after the initial scan and again when the update
+stream ends.
 
 Library callers can keep an `IncrementalScanner` and call `update` for each
 batch or `rescan` to reconcile. The returned counts show how many files and

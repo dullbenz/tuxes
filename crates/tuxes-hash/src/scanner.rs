@@ -2,6 +2,7 @@ use crate::error::HashError;
 use crate::merkle::{IndexedTree, MerkleTree, NodeHash};
 use rayon::prelude::*;
 use std::fs;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Options controlling the file scanner behaviour.
@@ -43,24 +44,38 @@ pub fn scan_with_options(root: &Path, opts: &ScanOptions) -> Result<MerkleTree, 
 }
 
 pub(crate) fn scan_indexed(root: &Path, opts: &ScanOptions) -> Result<IndexedTree, HashError> {
-    let root = root
-        .canonicalize()
-        .map_err(|e| HashError::io(root.display().to_string(), e))?;
+    let root = canonical_root(root)?;
     let paths = collect_files(&root, opts)?;
     Ok(IndexedTree::new(&root, hash_files(&root, paths, opts)?))
 }
 
-/// Finish all I/O before modifying a snapshot. Discovery and worker order
-/// do not affect the ordered map of children in each directory.
+pub(crate) fn canonical_root(root: &Path) -> Result<PathBuf, HashError> {
+    root.canonicalize()
+        .map_err(|e| HashError::io(root.display().to_string(), e))
+}
+
 pub(crate) fn hash_files(
     root: &Path,
     paths: Vec<PathBuf>,
     opts: &ScanOptions,
 ) -> Result<Vec<(PathBuf, NodeHash)>, HashError> {
-    let hash = |path: PathBuf| {
-        let digest = hash_file(&root.join(&path), opts.max_file_size)?;
+    map_files(root, paths, opts, |path| {
+        let absolute = root.join(&path);
+        let result = fs::metadata(&absolute)
+            .and_then(|metadata| hash_file(&absolute, &metadata, opts.max_file_size, None));
+        let digest = result.map_err(|e| HashError::io(absolute.display().to_string(), e))?;
         Ok((path, digest))
-    };
+    })
+}
+
+/// Finish all I/O before modifying the snapshot. Worker order does not affect
+/// the ordered map of children in each directory.
+pub(crate) fn map_files<T: Send>(
+    root: &Path,
+    paths: Vec<PathBuf>,
+    opts: &ScanOptions,
+    hash: impl Fn(PathBuf) -> Result<T, HashError> + Sync + Send,
+) -> Result<Vec<T>, HashError> {
     if paths.len() < 2 || opts.threads == Some(1) {
         return paths.into_iter().map(hash).collect();
     }
@@ -118,37 +133,36 @@ pub(crate) fn collect_files(root: &Path, opts: &ScanOptions) -> Result<Vec<PathB
 ///
 /// Other metadata (full permissions, ownership, timestamps) is NOT included
 /// to match typical monorepo tool behavior.
-fn hash_file(path: &Path, max_size: u64) -> Result<NodeHash, HashError> {
-    let display = path.display().to_string();
-
-    let metadata = fs::metadata(path).map_err(|e| HashError::io(&display, e))?;
-
+pub(crate) fn hash_file(
+    path: &Path,
+    metadata: &fs::Metadata,
+    max_size: u64,
+    open_file: Option<File>,
+) -> std::io::Result<NodeHash> {
     let mut hasher = blake3::Hasher::new();
 
-    // Include executable bit in hash (Unix only).
-    // This ensures `chmod +x script.sh` changes the hash, which is critical
-    // for shell scripts, binaries, and other executables.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode();
-        // Check if any executable bit is set (user, group, or other)
-        let is_executable = (mode & 0o111) != 0;
-        hasher.update(&[if is_executable { 1 } else { 0 }]);
-    }
+    hasher.update(&[u8::from(executable(metadata))]);
 
     if metadata.len() > max_size {
-        // For oversized files, hash just the metadata (size + path) so they
-        // still contribute to the tree without blowing up memory.
+        // Retain the existing behavior for callers using an explicit size limit.
         hasher.update(b"oversized:");
-        hasher.update(display.as_bytes());
+        hasher.update(path.to_string_lossy().as_bytes());
         hasher.update(&metadata.len().to_le_bytes());
-        return Ok(NodeHash::from_bytes(*hasher.finalize().as_bytes()));
+    } else {
+        let file = match open_file {
+            Some(file) => file,
+            None => File::open(path)?,
+        };
+        hasher.update_reader(file)?;
     }
 
-    let contents = fs::read(path).map_err(|e| HashError::io(&display, e))?;
-    hasher.update(&contents);
     Ok(NodeHash::from_bytes(*hasher.finalize().as_bytes()))
+}
+
+#[cfg(unix)]
+pub(crate) fn executable(metadata: &fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::mode(metadata) & 0o111 != 0
 }
 
 #[cfg(test)]
