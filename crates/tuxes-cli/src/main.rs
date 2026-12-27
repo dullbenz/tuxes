@@ -20,6 +20,9 @@ enum Command {
         /// After printing the initial root, read one JSON array of relative paths per line.
         #[arg(long)]
         updates: bool,
+        /// Read all included file contents without using the disk cache.
+        #[arg(long)]
+        no_cache: bool,
     },
 }
 
@@ -33,17 +36,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     match Cli::parse().command {
-        Command::Hash { path, updates } => {
-            let mut scanner = IncrementalScanner::new(&path, ScanOptions::default())?;
+        Command::Hash {
+            path,
+            updates,
+            no_cache,
+        } => {
+            let options = ScanOptions {
+                max_file_size: u64::MAX,
+                ..ScanOptions::default()
+            };
+            let ci = std::env::var_os("CI")
+                .is_some_and(|value| value != "false" && value != "0" && !value.is_empty());
+            let directory = if no_cache || ci {
+                None
+            } else {
+                dirs::cache_dir()
+            };
+            let mut scanner = match directory {
+                Some(directory) => IncrementalScanner::new_with_cache(
+                    &path,
+                    options,
+                    &directory.join("tuxes").join("scanner"),
+                )?,
+                None => IncrementalScanner::new(&path, options)?,
+            };
             let mut out = io::stdout().lock();
             writeln!(out, "{}", scanner.tree().root_hash())?;
             out.flush()?;
+            save_cache(&mut scanner);
             if updates {
-                process_updates(&mut scanner, io::stdin().lock(), out)?;
+                let result = process_updates(&mut scanner, io::stdin().lock(), out);
+                save_cache(&mut scanner);
+                result?;
             }
         }
     }
     Ok(())
+}
+
+fn save_cache(scanner: &mut IncrementalScanner) {
+    if let Err(error) = scanner.save_cache() {
+        tracing::warn!(%error, "Could not save the local hash cache");
+    }
 }
 
 fn process_updates(

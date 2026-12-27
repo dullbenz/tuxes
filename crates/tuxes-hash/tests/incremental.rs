@@ -275,3 +275,40 @@ fn replacing_the_root_with_a_link_preserves_the_snapshot() {
     assert!(scanner.update(&["a".into()]).is_err());
     assert_same_tree(scanner.tree(), &before);
 }
+
+#[test]
+fn cache_restarts_reconcile_membership_and_ignore_corrupt_state() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("project");
+    let cache = tmp.path().join("cache");
+    write(&root, "old/file", "keep these contents");
+    write(&root, "keep", "unchanged across restarts");
+    write(&root, "remove", "gone after restart");
+    write(&root, "edit", "old");
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let mut first =
+        IncrementalScanner::new_with_cache(&root, ScanOptions::default(), &cache).unwrap();
+    first.save_cache().unwrap();
+    fs::rename(root.join("old"), root.join("new")).unwrap();
+    fs::remove_file(root.join("remove")).unwrap();
+    write(&root, "add", "new path");
+    write(&root, "edit", "new");
+
+    let mut restarted =
+        IncrementalScanner::new_with_cache(&root, ScanOptions::default(), &cache).unwrap();
+    assert_fresh(&restarted);
+    restarted.save_cache().unwrap();
+
+    let records: Vec<_> = fs::read_dir(&cache)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    #[cfg(unix)]
+    assert_eq!(records.len(), 1);
+    for entry in records {
+        fs::write(entry.path(), "{invalid cache").unwrap();
+    }
+    let restarted =
+        IncrementalScanner::new_with_cache(&root, ScanOptions::default(), &cache).unwrap();
+    assert_fresh(&restarted);
+}
